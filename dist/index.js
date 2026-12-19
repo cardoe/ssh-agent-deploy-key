@@ -28249,40 +28249,94 @@ function getIndent(config) {
     }
     return '  ';
 }
-function match(criteria, context) {
+/** Split the value of a Match directive into its criteria, in order */
+function parseCriteria(value) {
+    const values = typeof value === 'string' ? [value] : value.map(({ val }) => val);
+    const result = [];
+    for (let i = 0; i < values.length; i++) {
+        const keyword = values[i];
+        switch (keyword.toLowerCase().replace(/^!/, '')) {
+            case 'all':
+            case 'canonical':
+            case 'final':
+                result.push([keyword, []]);
+                break;
+            default:
+                if (i + 1 >= values.length) {
+                    throw new Error(`Missing value for match criteria ${keyword}`);
+                }
+                result.push([keyword, values[++i]]);
+                break;
+        }
+    }
+    return result;
+}
+function criterionValues(criterion) {
+    return Array.isArray(criterion) ? criterion.map(item => typeof item === 'string' ? item : item.val) : criterion;
+}
+/** The map holds the last occurrence of each keyword in the parsed line. */
+function getCriteria(line) {
+    const edited = Object.entries(line.criteria).map(([keyword, criterion]) => ([keyword, criterionValues(criterion)]));
+    let parsed;
+    try {
+        parsed = parseCriteria(line.value);
+    }
+    catch {
+        return edited;
+    }
+    const remaining = new Map(edited);
+    const ordered = [];
+    for (let i = parsed.length - 1; i >= 0; i--) {
+        const [keyword] = parsed[i];
+        if (!Object.prototype.propertyIsEnumerable.call(line.criteria, keyword))
+            continue;
+        const value = remaining.get(keyword);
+        ordered.push(value === undefined ? parsed[i] : [keyword, value]);
+        remaining.delete(keyword);
+    }
+    return [...ordered.reverse(), ...remaining];
+}
+function matchHostname(criterion, hostname) {
+    const patterns = Array.isArray(criterion) ? criterion.map(pattern => pattern.toLowerCase()) : criterion.toLowerCase();
+    return (0, glob_ts_1.default)(patterns, hostname.toLowerCase());
+}
+function match(line, context) {
+    const criteria = getCriteria(line);
+    // like OpenSSH, a positive `final` asks for the final pass even if another criterion fails
+    if (!context.inFinalPass && criteria.some(([keyword]) => keyword.toLowerCase() === 'final')) {
+        context.doFinalPass = true;
+    }
     const testCriterion = (key, criterion) => {
         switch (key.toLowerCase()) {
             case 'all':
                 return true;
             case 'final':
-                if (context.inFinalPass) {
-                    return true;
-                }
-                context.doFinalPass = true;
-                return false;
+                return context.inFinalPass;
             case 'exec':
                 if (!context.options.matchExec) {
-                    return false;
+                    return undefined;
                 }
-                const command = `function main {
+                const command = `main() {
           ${criterion}
         }
         main`;
-                return (0, node_child_process_1.spawnSync)(command, { shell: true }).status === 0;
+                const { status } = (0, node_child_process_1.spawnSync)(command, { shell: true });
+                return status === null ? undefined : status === 0;
             case 'host':
-                return (0, glob_ts_1.default)(criterion, context.params.HostName);
+                return matchHostname(criterion, context.params.HostName);
             case 'originalhost':
-                return (0, glob_ts_1.default)(criterion, context.params.OriginalHost);
+                return matchHostname(criterion, context.params.OriginalHost);
             case 'user':
                 return (0, glob_ts_1.default)(criterion, context.params.User);
             case 'localuser':
                 return (0, glob_ts_1.default)(criterion, context.params.LocalUser);
         }
     };
-    for (const key in criteria) {
-        const criterion = criteria[key];
-        const values = Array.isArray(criterion) ? criterion.map(({ val }) => val) : criterion;
-        if (!testCriterion(key, values)) {
+    for (const [keyword, criterion] of criteria) {
+        const negated = keyword.startsWith('!');
+        const result = testCriterion(negated ? keyword.slice(1) : keyword, criterion);
+        // criteria that can't be tested never match, negated or not
+        if (result === undefined || result === negated) {
             return false;
         }
     }
@@ -28339,6 +28393,7 @@ class SSHConfig extends Array {
             doFinalPass: false,
         };
         const obj = {};
+        const resolved = new Set();
         const setProperty = (name, value) => {
             const key = computeOpts?.ignoreCase ? name.toLowerCase() : name;
             let val;
@@ -28363,12 +28418,15 @@ class SSHConfig extends Array {
                 list.push(...[].concat(val));
             }
             else if (obj[key] == null) {
-                if (name === 'HostName') {
+                // the first HostName or User wins, no matter how it is spelled
+                const param = name.toLowerCase();
+                if (param === 'hostname' && !resolved.has(param)) {
                     context.params.HostName = val0;
                 }
-                else if (name === 'User') {
+                else if (param === 'user' && !resolved.has(param)) {
                     context.params.User = val0;
                 }
+                resolved.add(param);
                 obj[key] = val;
             }
         };
@@ -28408,7 +28466,7 @@ class SSHConfig extends Array {
                         }
                     }
                 }
-                else if (/^match$/i.test(line.param) && 'criteria' in line && match(line.criteria, context)) {
+                else if (/^match$/i.test(line.param) && 'criteria' in line && match(line, context)) {
                     for (const subline of line.config) {
                         if (subline.type === LineType.DIRECTIVE) {
                             setProperty(subline.param, subline.value);
@@ -28731,30 +28789,10 @@ function parse(text) {
             result.after = trailingSpace + comment().content;
         }
         if (/^Match$/i.test(param)) {
-            const criteria = {};
             if (typeof result.value === 'string') {
                 result.value = [{ val: result.value, separator: '', quoted: result.quoted }];
             }
-            let i = 0;
-            while (i < result.value.length) {
-                const { val: keyword } = result.value[i];
-                switch (keyword.toLowerCase()) {
-                    case 'all':
-                    case 'canonical':
-                    case 'final':
-                        criteria[keyword] = [];
-                        i += 1;
-                        break;
-                    default:
-                        if (i + 1 >= result.value.length) {
-                            throw new Error(`Missing value for match criteria ${keyword}`);
-                        }
-                        criteria[keyword] = result.value[i + 1].val;
-                        i += 2;
-                        break;
-                }
-            }
-            result.criteria = criteria;
+            result.criteria = Object.fromEntries(parseCriteria(result.value));
         }
         return result;
     }
