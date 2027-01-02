@@ -28207,10 +28207,13 @@ exports.glob = glob_ts_1.default;
 const node_child_process_1 = __nccwpck_require__(1421);
 const node_os_1 = __importDefault(__nccwpck_require__(8161));
 const RE_SPACE = /\s/;
+const RE_INLINE_SPACE = /[^\S\r\n]/;
 const RE_LINE_BREAK = /\r|\n/;
 const RE_SECTION_DIRECTIVE = /^(Host|Match)$/i;
 const RE_MULTI_VALUE_DIRECTIVE = /^(GlobalKnownHostsFile|Host|IPQoS|SendEnv|UserKnownHostsFile|ProxyCommand|KnownHostsCommand|Match|CanonicalDomains|Include)$/i;
 const RE_COMMAND_DIRECTIVE = /^(ProxyCommand|KnownHostsCommand)$/i;
+// a value that is quoted from start to end
+const RE_QUOTED_VALUE = /^"(?:\\.|[^"\\])*"$/;
 const RE_QUOTE_DIRECTIVE = /^(?:CertificateFile|IdentityFile|IdentityAgent|User|Include)$/i;
 const RE_SINGLE_LINE_DIRECTIVE = /^(Include|IdentityFile)$/i;
 /**
@@ -28249,40 +28252,94 @@ function getIndent(config) {
     }
     return '  ';
 }
-function match(criteria, context) {
+/** Split the value of a Match directive into its criteria, in order */
+function parseCriteria(value) {
+    const values = typeof value === 'string' ? [value] : value.map(({ val }) => val);
+    const result = [];
+    for (let i = 0; i < values.length; i++) {
+        const keyword = values[i];
+        switch (keyword.toLowerCase().replace(/^!/, '')) {
+            case 'all':
+            case 'canonical':
+            case 'final':
+                result.push([keyword, []]);
+                break;
+            default:
+                if (i + 1 >= values.length) {
+                    throw new Error(`Missing value for match criteria ${keyword}`);
+                }
+                result.push([keyword, values[++i]]);
+                break;
+        }
+    }
+    return result;
+}
+function criterionValues(criterion) {
+    return Array.isArray(criterion) ? criterion.map(item => typeof item === 'string' ? item : item.val) : criterion;
+}
+/** The map holds the last occurrence of each keyword in the parsed line. */
+function getCriteria(line) {
+    const edited = Object.entries(line.criteria).map(([keyword, criterion]) => ([keyword, criterionValues(criterion)]));
+    let parsed;
+    try {
+        parsed = parseCriteria(line.value);
+    }
+    catch {
+        return edited;
+    }
+    const remaining = new Map(edited);
+    const ordered = [];
+    for (let i = parsed.length - 1; i >= 0; i--) {
+        const [keyword] = parsed[i];
+        if (!Object.prototype.propertyIsEnumerable.call(line.criteria, keyword))
+            continue;
+        const value = remaining.get(keyword);
+        ordered.push(value === undefined ? parsed[i] : [keyword, value]);
+        remaining.delete(keyword);
+    }
+    return [...ordered.reverse(), ...remaining];
+}
+function matchHostname(criterion, hostname) {
+    const patterns = Array.isArray(criterion) ? criterion.map(pattern => pattern.toLowerCase()) : criterion.toLowerCase();
+    return (0, glob_ts_1.default)(patterns, hostname.toLowerCase());
+}
+function match(line, context) {
+    const criteria = getCriteria(line);
+    // like OpenSSH, a positive `final` asks for the final pass even if another criterion fails
+    if (!context.inFinalPass && criteria.some(([keyword]) => keyword.toLowerCase() === 'final')) {
+        context.doFinalPass = true;
+    }
     const testCriterion = (key, criterion) => {
         switch (key.toLowerCase()) {
             case 'all':
                 return true;
             case 'final':
-                if (context.inFinalPass) {
-                    return true;
-                }
-                context.doFinalPass = true;
-                return false;
+                return context.inFinalPass;
             case 'exec':
                 if (!context.options.matchExec) {
-                    return false;
+                    return undefined;
                 }
-                const command = `function main {
+                const command = `main() {
           ${criterion}
         }
         main`;
-                return (0, node_child_process_1.spawnSync)(command, { shell: true }).status === 0;
+                const { status } = (0, node_child_process_1.spawnSync)(command, { shell: true });
+                return status === null ? undefined : status === 0;
             case 'host':
-                return (0, glob_ts_1.default)(criterion, context.params.HostName);
+                return matchHostname(criterion, context.params.HostName);
             case 'originalhost':
-                return (0, glob_ts_1.default)(criterion, context.params.OriginalHost);
+                return matchHostname(criterion, context.params.OriginalHost);
             case 'user':
                 return (0, glob_ts_1.default)(criterion, context.params.User);
             case 'localuser':
                 return (0, glob_ts_1.default)(criterion, context.params.LocalUser);
         }
     };
-    for (const key in criteria) {
-        const criterion = criteria[key];
-        const values = Array.isArray(criterion) ? criterion.map(({ val }) => val) : criterion;
-        if (!testCriterion(key, values)) {
+    for (const [keyword, criterion] of criteria) {
+        const negated = keyword.startsWith('!');
+        const result = testCriterion(negated ? keyword.slice(1) : keyword, criterion);
+        // criteria that can't be tested never match, negated or not
+        if (result === undefined || result === negated) {
             return false;
         }
     }
@@ -28339,6 +28396,7 @@ class SSHConfig extends Array {
             doFinalPass: false,
         };
         const obj = {};
+        const resolved = new Set();
         const setProperty = (name, value) => {
             const key = computeOpts?.ignoreCase ? name.toLowerCase() : name;
             let val;
@@ -28363,12 +28421,18 @@ class SSHConfig extends Array {
                 list.push(...[].concat(val));
             }
             else if (obj[key] == null) {
-                if (name === 'HostName') {
-                    context.params.HostName = val0;
+                // the first HostName or User wins, no matter how it is spelled
+                const param = name.toLowerCase();
+                if (param === 'hostname' && !resolved.has(param) && !context.inFinalPass) {
+                    // like OpenSSH, Match host and the final pass see HostName with
+                    // its %h and %% tokens expanded. The final pass keeps the hostname
+                    // it started with.
+                    context.params.HostName = val0.replace(/%([%h])/g, (_, token) => token === 'h' ? context.params.Host : '%');
                 }
-                else if (name === 'User') {
+                else if (param === 'user' && !resolved.has(param)) {
                     context.params.User = val0;
                 }
+                resolved.add(param);
                 obj[key] = val;
             }
         };
@@ -28408,7 +28472,7 @@ class SSHConfig extends Array {
                         }
                     }
                 }
-                else if (/^match$/i.test(line.param) && 'criteria' in line && match(line.criteria, context)) {
+                else if (/^match$/i.test(line.param) && 'criteria' in line && match(line, context)) {
                     for (const subline of line.config) {
                         if (subline.type === LineType.DIRECTIVE) {
                             setProperty(subline.param, subline.value);
@@ -28423,7 +28487,8 @@ class SSHConfig extends Array {
         doPass();
         if (context.doFinalPass) {
             context.inFinalPass = true;
-            context.params.Host = context.params.HostName;
+            // like OpenSSH, the final pass matches Host against the lowercased hostname
+            context.params.Host = context.params.HostName.toLowerCase();
             doPass();
         }
         return obj;
@@ -28570,9 +28635,9 @@ function parse(text) {
     function next() {
         return input[i++];
     }
-    function space() {
+    function space(pattern = RE_SPACE) {
         let spaces = '';
-        while (RE_SPACE.test(chr)) {
+        while (pattern.test(chr)) {
             spaces += chr;
             chr = next();
         }
@@ -28588,19 +28653,22 @@ function parse(text) {
     }
     function parameter() {
         let param = '';
-        while (chr && /[^ \t=]/.test(chr)) {
+        while (chr && /[^ \t=\r\n]/.test(chr)) {
             param += chr;
             chr = next();
         }
         return param;
     }
+    // stops at a line break, so that a keyword without a value does not take
+    // the next line as its value
     function separator() {
-        let sep = space();
+        let sep = space(RE_INLINE_SPACE);
         if (chr === '=') {
             sep += chr;
             chr = next();
+            sep += space(RE_INLINE_SPACE);
         }
-        return (sep + space());
+        return sep;
     }
     // whitespace right before a trailing `#` comment, kept so that stringify
     // can reproduce the comment where it was
@@ -28649,9 +28717,12 @@ function parse(text) {
     // Host *.co.uk
     // Host * !local.dev
     // Host "foo bar"
-    function values() {
+    function values(param) {
         const results = [];
+        const isCommand = RE_COMMAND_DIRECTIVE.test(param);
         let val = '';
+        // current value as written, with its quotes and backslashes
+        let raw = '';
         // whether current value is quoted or not
         let valQuoted = false;
         // the separator preceding current value
@@ -28662,6 +28733,17 @@ function parse(text) {
         // spaces after the last complete value
         let spacesAfterValue = '';
         trailingSpace = '';
+        const pushValue = () => {
+            // ProxyCommand ~/bin/proxy-"%h"
+            // the shell runs a command as written, and quotes around the whole word
+            // would stop it from expanding `~`
+            if (isCommand && (valQuoted || /\\[ \t]/.test(raw)) && !RE_QUOTED_VALUE.test(raw)) {
+                results.push({ val: raw, raw, separator: valSeparator, quoted: false });
+            }
+            else {
+                results.push({ val, separator: valSeparator, quoted: valQuoted });
+            }
+        };
         while (chr && !RE_LINE_BREAK.test(chr)) {
             if (escaped) {
                 val += chr === '"' ? chr : `\\${chr}`;
@@ -28670,6 +28752,8 @@ function parse(text) {
             }
             else if (chr === '"') {
                 quoted = !quoted;
+                // a quoted value counts even when it is empty, like `ProxyCommand ""`
+                valQuoted = true;
                 spacesAfterValue = '';
             }
             else if (chr === '\\') {
@@ -28678,13 +28762,13 @@ function parse(text) {
             }
             else if (quoted) {
                 val += chr;
-                valQuoted = true;
                 spacesAfterValue = '';
             }
             else if (/[ \t=]/.test(chr)) {
-                if (val) {
-                    results.push({ val, separator: valSeparator, quoted: valQuoted });
+                if (val || valQuoted) {
+                    pushValue();
                     val = '';
+                    raw = '';
                     valQuoted = false;
                     valSeparator = chr;
                 }
@@ -28700,26 +28784,49 @@ function parse(text) {
                 val += chr;
                 spacesAfterValue = '';
             }
+            if (!spacesAfterValue)
+                raw += chr;
             chr = next();
         }
         if (quoted || escaped) {
             throw new Error(`Unexpected line break at ${results.map(({ val }) => val).concat(val).join(' ')}`);
         }
-        if (val)
-            results.push({ val, separator: valSeparator, quoted: valQuoted });
-        return results.length > 1 ? results : results[0].val;
+        if (val || valQuoted)
+            pushValue();
+        // nothing but separators after the keyword
+        if (results.length === 0)
+            throw new Error(`Missing argument for ${param}`);
+        // like OpenSSH, a Host pattern can't be empty (`Host ""`, `Host foo ""`)
+        if (/^Host$/i.test(param) && results.some(({ val }) => val === '')) {
+            throw new Error(`Empty argument for ${param}`);
+        }
+        // a quoted empty value stays in a list, so that it keeps its quotes
+        if (results.length > 1 || results[0].val === '')
+            return { value: results, quoted: false };
+        return { value: results[0].val, quoted: results[0].quoted };
     }
     function directive() {
         const type = LineType.DIRECTIVE;
         const param = parameter();
+        const sep = separator();
+        // like OpenSSH, a keyword needs an argument on the same line. A quoted
+        // empty argument, like `ProxyCommand ""`, is still an argument.
+        if (param && (!chr || RE_LINE_BREAK.test(chr))) {
+            throw new Error(`Missing argument for ${param}`);
+        }
         // Host "foo bar" baz
-        const multiple = RE_MULTI_VALUE_DIRECTIVE.test(param);
+        const startsWithQuote = chr === '"';
+        // a single value of a multi-value directive is a string, like
+        // `Host "foo bar"`, so its quotes are kept on the directive for stringify
+        const { value: val, quoted } = RE_MULTI_VALUE_DIRECTIVE.test(param)
+            ? values(param)
+            : { value: value(), quoted: startsWithQuote };
         const result = {
             type,
             param,
-            separator: separator(),
-            quoted: !multiple && chr === '"',
-            value: multiple ? values() : value(),
+            separator: sep,
+            quoted,
+            value: val,
             before: '',
             after: '',
         };
@@ -28731,30 +28838,10 @@ function parse(text) {
             result.after = trailingSpace + comment().content;
         }
         if (/^Match$/i.test(param)) {
-            const criteria = {};
             if (typeof result.value === 'string') {
                 result.value = [{ val: result.value, separator: '', quoted: result.quoted }];
             }
-            let i = 0;
-            while (i < result.value.length) {
-                const { val: keyword } = result.value[i];
-                switch (keyword.toLowerCase()) {
-                    case 'all':
-                    case 'canonical':
-                    case 'final':
-                        criteria[keyword] = [];
-                        i += 1;
-                        break;
-                    default:
-                        if (i + 1 >= result.value.length) {
-                            throw new Error(`Missing value for match criteria ${keyword}`);
-                        }
-                        criteria[keyword] = result.value[i + 1].val;
-                        i += 2;
-                        break;
-                }
-            }
-            result.criteria = criteria;
+            result.criteria = Object.fromEntries(parseCriteria(result.value));
         }
         return result;
     }
@@ -28798,11 +28885,13 @@ function parse(text) {
  */
 function stringify(config) {
     let str = '';
-    function formatValue(value, quoted) {
+    function formatValue(value, quoted, isCommand = false) {
         if (Array.isArray(value)) {
             let result = '';
-            for (const { val, separator, quoted } of value) {
-                result += (result ? separator : '') + formatValue(val, quoted || RE_SPACE.test(val));
+            for (const { val, separator, quoted, raw } of value) {
+                // only an unchanged command word can reuse its original quoting
+                const keepRaw = isCommand && val === raw;
+                result += (result ? separator : '') + formatValue(val, quoted || (!keepRaw && RE_SPACE.test(val)));
             }
             return result;
         }
@@ -28813,7 +28902,7 @@ function stringify(config) {
     function formatDirective(line) {
         const quoted = line.quoted
             || (RE_QUOTE_DIRECTIVE.test(line.param) && typeof line.value === 'string' && RE_SPACE.test(line.value));
-        const value = formatValue(line.value, quoted);
+        const value = formatValue(line.value, quoted, RE_COMMAND_DIRECTIVE.test(line.param));
         return `${line.param}${line.separator}${value}`;
     }
     const format = (line) => {
